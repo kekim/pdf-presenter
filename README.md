@@ -18,6 +18,7 @@ One screen shows the **presenter view** (current slide, next-slide preview, time
 - **Pen** — pressure-sensitive with a Windows Ink stylus (thickness follows pen pressure); flip the stylus to erase
 - **Highlighter and eraser**, four ink colors (hotkeys `1`–`4`), separate color memory for pen and highlighter
 - **Draw on either window** — handy for touch-screen podium displays; everything mirrors both ways
+- **Speaker notes / script** — shown only in the presenter view, under the next-slide preview (see [Speaker notes](#speaker-notes))
 - **Per-page annotations** — strokes stay on their page while you present; the PDF file is never modified
 - **Black screen** (`B`), **display swap** (`F6`), presentation-remote friendly (`PgUp`/`PgDn`)
 
@@ -48,11 +49,21 @@ Developed and tested on Windows 11. The code is plain PyQt6 and should largely w
 | `B` | Toggle black screen |
 | `F5` | Show/hide audience view (`Esc` on the audience view hides it) |
 | `F6` | Swap presenter/audience displays |
+| `Ctrl+=` / `Ctrl+-` | Script font size up / down |
+| `Shift+↓` / `Shift+↑` | Scroll the script |
 | `Ctrl+Z` | Undo last stroke |
 | `Ctrl+Delete` | Clear annotations on current page |
 | `Ctrl+O` | Open PDF |
 
 Mouse on a slide (either window): in laser mode, click = next, right-click = previous, wheel = navigate; in pen/highlighter mode, drag to draw; in eraser mode, click a stroke to remove it. All hotkeys work regardless of which window has focus.
+
+## Speaker notes
+
+Notes are read from the PDF itself: every **text annotation** (sticky-note comment) on a page is treated as that page's script. Nothing else is needed — if the PDF has such annotations, a script panel appears in the presenter view; if not, the panel stays hidden. The notes never appear on the audience screen, and note icons are hidden from the rendered slide.
+
+- Paragraphs are separated by blank lines; a leading `[heading]` in a paragraph is highlighted.
+- `Ctrl+=` / `Ctrl+-` change the script font size (remembered), `Shift+↓` / `Shift+↑` scroll the script.
+- From LaTeX/Beamer, such annotations can be produced with e.g. the `pdfcomment` package (`\pdfcomment{...}`) or pdfpc-style notes (`\pdfpcnote{...}`); any PDF editor's "add comment" feature works too.
 
 ## Building the portable exe
 

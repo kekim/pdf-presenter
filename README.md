@@ -20,6 +20,7 @@ One screen shows the **presenter view** (current slide, next-slide preview, time
 - **Draw on either window** — handy for touch-screen podium displays; everything mirrors both ways
 - **Speaker notes / script** — shown only in the presenter view, under the next-slide preview (see [Speaker notes](#speaker-notes))
 - **Per-page annotations** — strokes stay on their page while you present; the PDF file is never modified
+- **Live reload** — the PDF is not locked while open; when another program rewrites it (recompiling LaTeX, saving from an editor, cloud sync) the slides and script refresh automatically within about a second, keeping the current page, ink, timer and black-screen state
 - **Black screen** (`B`), **display swap** (`F6`), presentation-remote friendly (`PgUp`/`PgDn`)
 
 The UI language is currently Korean. Contributions (including translations) are welcome.

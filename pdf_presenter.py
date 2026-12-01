@@ -7,7 +7,9 @@
 실행:  pythonw pdf_presenter.py [열_PDF_경로]
 """
 
+import hashlib
 import html
+import os
 import re
 import sys
 import time
@@ -118,6 +120,15 @@ def notes_to_html(text, pt):
     return f'<div style="font-size:{pt}pt; color:#e6e6e8;">{"".join(out)}</div>'
 
 
+def file_signature(path):
+    """(수정 시각, 크기) — 파일 변경 감지용. 파일이 없으면 None."""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return None
+    return (s.st_mtime_ns, s.st_size)
+
+
 @dataclass
 class Stroke:
     tool: str
@@ -170,7 +181,8 @@ class RenderCache:
 class State(QObject):
     """두 창이 공유하는 프레젠테이션 상태."""
 
-    doc_changed = pyqtSignal()
+    doc_changed = pyqtSignal()       # 새 문서를 엶 (페이지·필기·타이머 초기화)
+    doc_reloaded = pyqtSignal()      # 같은 파일이 바뀌어 다시 불러옴 (발표 상태 유지)
     page_changed = pyqtSignal()
     annos_changed = pyqtSignal()     # 완료된 획 집합이 바뀜 (지우기/되돌리기 등) → 전체 갱신
     stroke_changed = pyqtSignal()    # 그리는 중인 획에 점 추가 → 그 주변만 부분 갱신
@@ -192,18 +204,35 @@ class State(QObject):
         self.active_stroke = None  # 그리는 중인 획
         self.laser = (0.0, 0.0, False)
         self.black = False
+        self.password = None
+        self.file_sig = None       # 불러온 파일의 (수정 시각, 크기)
+        self.digest = None         # 불러온 파일 내용의 해시
+        self._pending_sig = None   # 변경이 감지되어 쓰기 완료를 기다리는 서명
 
     # ---- 문서 ----
-    def load(self, path, password=None):
-        doc = pymupdf.open(path)
+    @staticmethod
+    def _open(data, password):
+        doc = pymupdf.open(stream=data, filetype="pdf")
         if doc.needs_pass:
             if password is None or not doc.authenticate(password):
                 doc.close()
                 raise ValueError("password")
+        return doc
+
+    def load(self, path, password=None):
+        # 파일 전체를 메모리로 읽고 바로 닫는다. 경로로 열면 MuPDF가 핸들을 계속
+        # 쥐고 있어서, 발표 중에 LaTeX 재컴파일 등으로 PDF를 교체·삭제할 수 없고
+        # 덮어쓰면 열린 문서가 깨진다.
+        sig = file_signature(path)  # 읽기 전 서명: 읽는 도중 바뀌면 나중에 재감지됨
+        with open(path, "rb") as f:
+            data = f.read()
+        doc = self._open(data, password)
         self.notes = extract_notes(doc)  # 렌더 캐시 생성 전에 (아이콘 숨김 반영)
         self.doc = doc
         self.cache = RenderCache(doc)
         self.path = path
+        self.password = password
+        self.file_sig, self.digest, self._pending_sig = sig, hashlib.sha1(data).digest(), None
         self.count = doc.page_count
         self.page = 0
         self.strokes = {}
@@ -212,6 +241,52 @@ class State(QObject):
         self.black = False
         self.doc_changed.emit()
         self.page_changed.emit()
+
+    def check_file(self):
+        """열린 PDF가 다른 프로세스에 의해 바뀌었으면 다시 불러온다 (주기적으로 호출).
+
+        바뀐 것을 처음 본 시점에는 기다렸다가, 다음 호출에서도 서명이 그대로일
+        때(쓰기가 끝났을 때)만 읽는다. 다시 불러왔으면 True.
+        """
+        if self.doc is None or not self.path:
+            return False
+        sig = file_signature(self.path)
+        if sig is None or sig == self.file_sig:  # 교체·삭제 중이거나 변화 없음
+            self._pending_sig = None
+            return False
+        if sig != self._pending_sig:
+            self._pending_sig = sig
+            return False
+        self._pending_sig = None
+        try:
+            with open(self.path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return False  # 쓰는 쪽이 잠금 중 — 다음 확인 때 재시도
+        # 이 버전은 결과와 상관없이 다시 시도하지 않음 (파일이 또 바뀌면 재시도)
+        self.file_sig = sig
+        digest = hashlib.sha1(data).digest()
+        if digest == self.digest:  # 다시 컴파일했지만 내용이 같음
+            return False
+        if not (data.startswith(b"%PDF") and b"%%EOF" in data[-2048:]):
+            return False  # 아직 쓰는 중이거나 깨진 파일
+        try:
+            doc = self._open(data, self.password)
+        except Exception:
+            return False
+        if doc.page_count == 0:
+            return False
+        self.notes = extract_notes(doc)
+        self.doc = doc
+        self.cache = RenderCache(doc)
+        self.digest = digest
+        self.count = doc.page_count
+        self.page = min(self.page, self.count - 1)
+        # 필기는 페이지 번호 기준으로 유지, 사라진 페이지의 필기만 버림
+        self.strokes = {i: s for i, s in self.strokes.items() if i < self.count}
+        self.ink_rev += 1
+        self.doc_reloaded.emit()
+        return True
 
     # ---- 탐색 ----
     def set_page(self, index):
@@ -338,6 +413,7 @@ class SlideView(QWidget):
         if interactive:
             self.setMouseTracking(True)
         state.doc_changed.connect(self.update)
+        state.doc_reloaded.connect(self.update)
         state.page_changed.connect(self.update)
         state.black_changed.connect(self.update)
         if page_offset == 0:  # 다음 슬라이드 미리보기는 잉크·레이저와 무관
@@ -734,6 +810,13 @@ class PresenterWindow(QMainWindow):
         self._clock.timeout.connect(self._tick)
         self._clock.start(500)
 
+        # 열린 PDF가 다른 프로세스(LaTeX 재컴파일, 편집기, 동기화)로 바뀌면 자동 새로고침.
+        # 교체 저장(rename)과 클라우드 동기화에도 확실히 반응하도록 이벤트 대신 폴링.
+        self.state.doc_reloaded.connect(self._on_doc_reloaded)
+        self._watch = QTimer(self)
+        self._watch.timeout.connect(self.state.check_file)
+        self._watch.start(700)
+
         QGuiApplication.instance().screenAdded.connect(self._screens_changed)
         QGuiApplication.instance().screenRemoved.connect(self._screens_changed)
 
@@ -1069,7 +1152,6 @@ class PresenterWindow(QMainWindow):
         except Exception as ex:
             QMessageBox.warning(self, "PDF 프리젠터", f"PDF를 열 수 없습니다:\n{ex}")
             return
-        import os
         self.settings.setValue("last_dir", os.path.dirname(path))
 
     def dragEnterEvent(self, e):
@@ -1080,8 +1162,19 @@ class PresenterWindow(QMainWindow):
     def dropEvent(self, e):
         self.load_pdf(e.mimeData().urls()[0].toLocalFile())
 
+    def _apply_notes_layout(self):
+        """스크립트 유무에 따라 패널을 보이거나 숨기고 오른쪽 열을 재배치."""
+        has_notes = bool(self.state.notes)
+        self.notes_box.setVisible(has_notes)
+        self.clock_row.setDirection(QBoxLayout.Direction.LeftToRight if has_notes
+                                    else QBoxLayout.Direction.TopToBottom)
+        if has_notes:
+            self.main_split.setSizes([640, 360])
+            self.side_split.setSizes([330, 670])
+        else:
+            self.main_split.setSizes([740, 260])
+
     def _on_doc_changed(self):
-        import os
         st = self.state
         self.setWindowTitle(f"PDF 프리젠터 — {os.path.basename(st.path)}")
         self.page_spin.setEnabled(True)
@@ -1089,22 +1182,28 @@ class PresenterWindow(QMainWindow):
         self.count_label.setText(f" / {st.count}  ")
         self.act_black.setChecked(False)
         self.reset_timer()
-        # 스크립트가 있는 PDF면 패널을 보이고 오른쪽 열을 넓힘
-        has_notes = bool(st.notes)
-        self.notes_box.setVisible(has_notes)
-        self.clock_row.setDirection(QBoxLayout.Direction.LeftToRight if has_notes
-                                    else QBoxLayout.Direction.TopToBottom)
-        if has_notes:
-            self.main_split.setSizes([640, 360])
-            self.side_split.setSizes([330, 670])
+        self._apply_notes_layout()
+        if st.notes:
             self.statusBar().showMessage(
                 f"스크립트 {len(st.notes)}개 페이지 로드됨 · 글자 크기 Ctrl+= / Ctrl+- · "
                 "스크롤 Shift+↓ / Shift+↑")
-        else:
-            self.main_split.setSizes([740, 260])
         # 화면이 2개 이상이면 청중 화면 자동 시작
         if len(QGuiApplication.screens()) > 1 and not self.audience.isVisible():
             self.show_audience()
+
+    def _on_doc_reloaded(self):
+        """파일이 바뀌어 다시 불러옴: 페이지·타이머·검은 화면·패널 크기는 그대로."""
+        st = self.state
+        self.page_spin.setRange(1, st.count)
+        self.count_label.setText(f" / {st.count}  ")
+        if bool(st.notes) == self.notes_box.isHidden():  # 스크립트 유무가 바뀐 경우만
+            self._apply_notes_layout()
+        bar = self.notes_view.verticalScrollBar()
+        pos = bar.value()
+        self._on_page_changed()
+        bar.setValue(pos)
+        self.statusBar().showMessage(
+            time.strftime("PDF 파일이 바뀌어 다시 불러왔습니다 (%H:%M:%S)"), 10000)
 
     def _on_page_changed(self):
         st = self.state
